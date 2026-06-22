@@ -82,7 +82,11 @@ async def docker_ps(all: bool = False) -> str:
                     [
                         f"{host_port}->{container_port}"
                         for container_port, host_ports in container.ports.items()
-                        for host_port in host_ports
+                        # Docker returns None (not []) for a port that's EXPOSED
+                        # but not PUBLISHED — guard it or `for host_port in None`
+                        # raises "'NoneType' object is not iterable" and the whole
+                        # docker_ps call fails (known upstream bug).
+                        for host_port in (host_ports or [])
                     ]
                 )
                 if container.ports
