@@ -19,8 +19,8 @@ RUN apt-get update && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# Install uv using the official method
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+# Install uv using the official Astral image (docker.io copy of the ghcr.io image)
+COPY --from=astral/uv:latest /uv /uvx /bin/
 
 # Copy project files and install dependencies
 COPY pyproject.toml uv.lock* ./
