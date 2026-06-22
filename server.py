@@ -254,8 +254,11 @@ async def docker_run(
 
         if detach:
             return f"Container started: {container.id[:12]} with hostname: {HOSTNAME}"
-        else:
-            return container.logs().decode("utf-8")
+        # With detach=False the docker SDK returns the container's stdout as bytes,
+        # not a Container object, so decode those bytes directly.
+        if isinstance(container, (bytes, bytearray)):
+            return container.decode("utf-8")
+        return container.logs().decode("utf-8")
     except docker.errors.ImageNotFound:
         return f"Error: Image not found: {image}"
     except docker.errors.APIError as e:
@@ -331,6 +334,127 @@ async def docker_pull(image: str) -> str:
         return f"Successfully pulled image: {image} (ID: {image_obj.id[:12]})"
     except docker.errors.APIError as e:
         return f"Error: {str(e)}"
+
+
+# Default wall-clock limit (seconds) for CLI-backed tools so a synchronous MCP
+# call can never wait forever on a build or compose action that stalls.
+CLI_TIMEOUT = 600
+
+
+async def _run_cli(argv: List[str], timeout: int = CLI_TIMEOUT) -> str:
+    """
+    Run a Docker CLI command and return its combined stdout/stderr.
+
+    Used by the build and compose tools, which shell out to the docker CLI
+    (bundled in the image) rather than the SDK. A hard timeout kills the
+    process and returns an error instead of blocking the MCP call.
+
+    Args:
+        argv: Command and arguments, e.g. ["docker", "build", "-t", "x", "."]
+        timeout: Maximum seconds to wait before killing the process
+    """
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except FileNotFoundError:
+        return f"Error: command not found: {argv[0]}"
+
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        return f"Error: command timed out after {timeout}s: {' '.join(argv)}"
+
+    output = stdout.decode("utf-8", errors="replace") if stdout else ""
+    if process.returncode != 0:
+        return f"Error (exit {process.returncode}):\n{output}"
+    return output if output else "(no output)"
+
+
+@mcp.tool()
+async def docker_build(
+    path: str,
+    tag: str,
+    dockerfile: Optional[str] = None,
+    build_args: Optional[Dict[str, str]] = None,
+    no_cache: bool = False,
+) -> str:
+    """
+    Build a Docker image from a build context.
+
+    Args:
+        path: Path to the build context directory
+        tag: Tag to apply to the built image (e.g. "myimage:latest")
+        dockerfile: Path to the Dockerfile, relative to the build context
+                    (default: "Dockerfile" in the context root)
+        build_args: Build-time variables as key-value pairs
+        no_cache: Do not use cache when building the image
+    """
+    argv = ["docker", "build", "-t", tag]
+    if dockerfile:
+        argv += ["-f", dockerfile]
+    if no_cache:
+        argv.append("--no-cache")
+    if build_args:
+        for key, value in build_args.items():
+            argv += ["--build-arg", f"{key}={value}"]
+    argv.append(path)
+    return await _run_cli(argv)
+
+
+# Compose actions that complete and return, rather than attaching to a stream.
+_COMPOSE_ACTIONS = {
+    "up",
+    "down",
+    "ps",
+    "logs",
+    "build",
+    "restart",
+    "stop",
+    "pull",
+}
+
+
+@mcp.tool()
+async def docker_compose(
+    action: str,
+    path: str,
+    services: Optional[List[str]] = None,
+    detach: bool = True,
+    project_name: Optional[str] = None,
+) -> str:
+    """
+    Run a Docker Compose command against a compose file.
+
+    Args:
+        action: One of up, down, ps, logs, build, restart, stop, pull
+        path: Path to the compose file (e.g. "/stack/compose.yml")
+        services: Optional list of services to target (default: all)
+        detach: For "up", run in the background (default: True). Non-detached
+                "up" attaches to logs and would block, so it is forced detached.
+        project_name: Optional compose project name (-p)
+    """
+    if action not in _COMPOSE_ACTIONS:
+        allowed = ", ".join(sorted(_COMPOSE_ACTIONS))
+        return f"Error: unsupported action '{action}'. Allowed: {allowed}"
+
+    argv = ["docker", "compose", "-f", path]
+    if project_name:
+        argv += ["-p", project_name]
+    argv.append(action)
+    if action == "up":
+        # Always detach: attaching would stream forever and block the call.
+        argv.append("-d")
+    elif action == "logs":
+        # Bounded log read; --follow would block the call.
+        argv += ["--no-color", "--tail", "200"]
+    if services:
+        argv += services
+    return await _run_cli(argv)
 
 
 @mcp.resource("docker://containers")
@@ -426,6 +550,8 @@ def docker_help() -> str:
     - Stop or remove containers
     - View container logs
     - Pull Docker images
+    - Build an image from a Dockerfile
+    - Manage multi-container stacks with Docker Compose
 
     What would you like to do with Docker today?
     """
