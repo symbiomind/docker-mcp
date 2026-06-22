@@ -164,6 +164,7 @@ async def docker_run(
     ports: Optional[List[str]] = None,
     volumes: Optional[List[str]] = None,
     name: Optional[str] = None,
+    restart_policy: Optional[str] = None,
 ) -> str:
     """
     Run a Docker container.
@@ -185,6 +186,12 @@ async def docker_run(
                - "named_volume:container_path:mode" (e.g. "my_volume:/container/path:ro")
                - "volume_name" (e.g. "my_volume", container path will be the same)
         name: Name for the container
+        restart_policy: Auto-restart behaviour. One of "no" (default),
+               "on-failure", "always", or "unless-stopped". Use
+               "unless-stopped" so a detached container comes back UP (not
+               Exited) after the gateway/DinD restarts — otherwise the inner
+               dockerd starts fresh and leaves it stopped, where it silently
+               vanishes from a default docker_ps. None = no policy set.
     """
     try:
         # Convert ports from list format to dict format for docker-py
@@ -245,6 +252,17 @@ async def docker_run(
                         "mode": "rw",
                     }
 
+        # Optional restart policy (docker-py wants a {"Name": ...} dict).
+        run_kwargs = {}
+        if restart_policy is not None:
+            valid_policies = {"no", "on-failure", "always", "unless-stopped"}
+            if restart_policy not in valid_policies:
+                return (
+                    f"Error: invalid restart_policy '{restart_policy}'. "
+                    f"Must be one of: {', '.join(sorted(valid_policies))}"
+                )
+            run_kwargs["restart_policy"] = {"Name": restart_policy}
+
         # Run the container
         container = docker_client.containers.run(
             image=image,
@@ -254,6 +272,7 @@ async def docker_run(
             ports=port_bindings,
             volumes=volume_bindings,
             name=name,
+            **run_kwargs,
         )
 
         if detach:
